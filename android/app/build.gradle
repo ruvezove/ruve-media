@@ -6,12 +6,20 @@ plugins {
 android {
     namespace 'dev.ruve.media'
     compileSdk 35
-    defaultConfig { applicationId 'dev.ruve.media.yasbpreview'; minSdk 26; targetSdk 35; versionCode 33; versionName '0.1.33-preview' }
-    packaging { resources.excludes += ['META-INF/versions/9/OSGI-INF/MANIFEST.MF'] }
+    defaultConfig { applicationId 'dev.ruve.media.yasbpreview'; minSdk 26; targetSdk 35; versionCode 34; versionName '0.1.34-preview' }
+    packaging {
+        resources.excludes += ['META-INF/versions/9/OSGI-INF/MANIFEST.MF']
+        // All three locked Bouncy Castle jars carry the same license; retain one identical copy.
+        resources.pickFirsts += ['META-INF/LICENSE.md']
+    }
     buildFeatures { compose true }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
 }
+dependencyLocking {
+    lockAllConfigurations()
+}
+
 dependencies {
     implementation platform('androidx.compose:compose-bom:2025.05.01')
     implementation 'androidx.activity:activity-compose:1.10.1'
@@ -19,6 +27,14 @@ dependencies {
     implementation 'androidx.compose.animation:animation'
     implementation 'androidx.compose.foundation:foundation'
     implementation 'com.hierynomus:sshj:0.40.0'
+    constraints {
+        ['bcprov-jdk18on', 'bcpkix-jdk18on', 'bcutil-jdk18on'].each { component ->
+            implementation("org.bouncycastle:${component}") {
+                version { strictly '1.87' }
+                because 'Keep SSHJ Bouncy Castle runtime on one patched release (including PKIX)'
+            }
+        }
+    }
     implementation 'com.google.zxing:core:3.5.4'
 }
 
