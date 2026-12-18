@@ -13,14 +13,25 @@ final class FindPhoneRemote implements AutoCloseable {
     private final Runnable changed;
     private final Handler main=new Handler(Looper.getMainLooper());
     private final ExecutorService io=Executors.newSingleThreadExecutor();
-    private final Set<String> consent=new HashSet<>();
+    private final FindPhoneConsent consent;
     private final Runnable tick=this::poll;
     private Connection peer;
     private String profile, stamp="", run, status="";
     private boolean active, busy, closed, ringing, audible;
     private volatile int epoch;
     private long last=-1000;
-    FindPhoneRemote(Context ctx,Runnable changed){receiver=new FindPhoneReceiver(ctx);this.changed=changed;}
+    FindPhoneRemote(Context ctx,Runnable changed){
+        receiver=new FindPhoneReceiver(ctx);
+        this.changed=changed;
+        var prefs=ctx.getApplicationContext().getSharedPreferences("find-phone-per-pc",Context.MODE_PRIVATE);
+        consent=new FindPhoneConsent(new FindPhoneConsent.Choices(){
+            @Override public boolean declined(String profile){return prefs.getBoolean(profile,false);}
+            @Override public void setDeclined(String profile,boolean declined){
+                if(declined)prefs.edit().putBoolean(profile,true).apply();
+                else prefs.edit().remove(profile).apply();
+            }
+        });
+    }
     private void reset(){
         epoch++;run=null;receiver.close();ringing=false;status="";main.removeCallbacks(tick);
     }
@@ -30,12 +41,16 @@ final class FindPhoneRemote implements AutoCloseable {
         }
     }
     void pause(){configure(peer,profile,stamp,false);}
-    void forget(String id){consent.remove(id);if(Objects.equals(profile,id))reset();}
-    private boolean opted(){return profile!=null&&consent.contains(profile);}
+    void forget(String id){
+        consent.forget(id);
+        if(Objects.equals(profile,id))configure(null,null,"",false);
+    }
+    private boolean paired(){return peer!=null&&peer.token!=null&&FindPhoneConsent.validProfile(profile);}
+    private boolean opted(){return consent.enabled(profile,paired());}
     void command(String action,String value){
-        if(closed||!stamp.equals(value)||peer==null||profile==null)return;
-        if("findphone-enable".equals(action)&&active){consent.add(profile);reset();schedule();}
-        else if("findphone-disable".equals(action)){consent.remove(profile);reset();}
+        if(closed||!stamp.equals(value)||!paired())return;
+        if("findphone-enable".equals(action)&&active){consent.setEnabled(profile,true);reset();schedule();}
+        else if("findphone-disable".equals(action)){consent.setEnabled(profile,false);reset();}
         else if("findphone-stop".equals(action)){reset();schedule();}
     }
     private void schedule(){
@@ -66,7 +81,7 @@ final class FindPhoneRemote implements AutoCloseable {
         final Connection c=peer; final int expected=epoch;final String visit=run;
         final long sent=SystemClock.elapsedRealtime();last=sent;busy=true;
         io.execute(()->{
-            JSONObject reply=null;try{if(expected==epoch)reply=c.findPhoneReport(outbound);}catch(Exception ignored){}
+            JSONObject reply=null;try{if(expected==epoch)reply=c.findPhoneReport(outbound,()->expected==epoch);}catch(Exception ignored){}
             JSONObject response=reply;
             main.post(()->{
                 busy=false;
@@ -88,7 +103,7 @@ final class FindPhoneRemote implements AutoCloseable {
         });
     }
     void state(JSONObject out)throws JSONException{
-        out.put("findPhoneOpted",opted()).put("findPhoneRinging",ringing).put("findPhoneReady",active&&peer!=null)
+        out.put("findPhoneOpted",opted()).put("findPhoneRinging",ringing).put("findPhoneReady",active&&paired())
            .put("findPhoneStatus",status);
     }
     @Override public void close(){closed=true;reset();io.shutdownNow();}

@@ -359,17 +359,6 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                     if(!pairing){adding=false;clearPairPreview();if(connection!=null)writeText(status,"Подключение · "+connection.routeName());}
                     break;
                 case "yasb-open": yasb.open(true);refreshYasb();break;
-                case "sms-compose": {
-                    if(!active||!hasWindowFocus())break;
-                    JSONObject message; try{message=new JSONObject(value);}catch(org.json.JSONException invalid){break;}
-                    var draft=LocalSmsDraft.create(message.optString("phone"),message.optString("text"));
-                    if(draft==null){Toast.makeText(this,"Проверь номер и текст.",Toast.LENGTH_SHORT).show();break;}
-                    try{startActivity(new Intent(Intent.ACTION_SENDTO,android.net.Uri.fromParts("smsto",draft.phone(),null)).putExtra("sms_body",draft.text()));}
-                    catch(android.content.ActivityNotFoundException | SecurityException e){
-                        Toast.makeText(this,"Android не нашёл приложение для SMS.",Toast.LENGTH_SHORT).show();
-                    }
-                    break;
-                }
                 case "contacts-open": contactsShare.open(true);break;
                 case "contacts-close": contactsShare.open(false);break;
                 case "contacts-share", "contacts-stop": contactsShare.command(name,value);break;
@@ -482,7 +471,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             sftp.state(s);
             monitor.configure(connection,routeStamp(),active&&!networkHold.lost());
             monitor.state(s);
-            findPhone.configure(connection,profiles.selected,routeStamp(),active&&resumed&&!networkHold.lost());
+            findPhone.configure(connection,profiles.selected,routeStamp(),active&&resumed&&hasWindowFocus()&&!networkHold.lost());
             findPhone.state(s);
             contactsShare.configure(connection,routeStamp(),active&&resumed&&hasWindowFocus()&&!networkHold.lost());
             contactsShare.state(s);

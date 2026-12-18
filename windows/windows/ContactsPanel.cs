@@ -14,6 +14,7 @@ sealed class ContactsPanel:Form
     readonly Button revoke=new(){Text="Отозвать доступ",AutoSize=true,MinimumSize=new(130,34)};
     RemoteServer? shown;
     string? nonce;
+    bool snapshotMode;
     CancellationTokenSource? searchRun;
     long generation;
     public ContactsPanel(Func<RemoteServer?> bridge,Action openSettings){
@@ -32,7 +33,7 @@ sealed class ContactsPanel:Form
             group.Controls.AddRange(widgets);body.Controls.Add(group);
         }
         Row(accept,decline,revoke,settings);Row(input,search);body.Controls.Add(rows);
-        body.Controls.Add(new Label{Text="На ПК поступают только совпадения по запросу: имя и две последние цифры номера. Контакты не сохраняются.",AutoSize=true,MaximumSize=new(470,0)});
+        body.Controls.Add(new Label{Text="При синхронизации ПК временно получает имена и последние две цифры номеров. Данные удаляются при отзыве, разрыве связи или окончании сеанса. Телефоны, фото и другие поля не передаются.",AutoSize=true,MaximumSize=new(470,0)});
         accept.Click+=(_,_)=>Approval(true);
         decline.Click+=(_,_)=>Approval(false);
         revoke.Click+=(_,_)=>{if(bridge()==shown)shown?.Contacts.Revoke();RefreshSession();};
@@ -44,7 +45,7 @@ sealed class ContactsPanel:Form
         Disposed+=(_,_)=>{timer.Dispose();searchRun?.Cancel();};
     }
     void Approval(bool allow){
-        if(shown==bridge()&&nonce is { } expected)shown?.Contacts.Approve(expected,allow);
+        if(shown==bridge()&&nonce is { } expected)shown?.Contacts.Approve(expected,allow,snapshotMode);
         RefreshSession();
     }
     void ClearContactData(){
@@ -64,18 +65,21 @@ sealed class ContactsPanel:Form
             if(changed||!session.Ready)ClearContactData();
         }
         var label=current?.PairedLabel is null?"Сначала подключи и сопряги телефон.":!session.Enabled?"Поиск контактов выключен в разрешениях на ПК.":
-            session.Pending?$"Сопряжённый телефон запрашивает доступ: ещё {session.Seconds} с.":session.Ready?$"Поиск доступен ещё {session.Seconds} с.":"Открой Ruve Media на телефоне и включи поиск контактов для этого ПК.";
+            session.Pending?(session.SnapshotMode?$"Телефон просит временно передать все имена и маски номеров: ещё {session.Seconds} с.":$"Сопряжённый телефон запрашивает доступ: ещё {session.Seconds} с."):
+            session.Ready?(session.SnapshotMode?(session.SnapshotCount is int n?$"Синхронизировано: {n}. Доступно ещё {session.Seconds} с.":$"Синхронизация… ещё {session.Seconds} с."):
+            $"Поиск доступен ещё {session.Seconds} с."):"Открой Ruve Media на телефоне и включи поиск контактов для этого ПК.";
         if(state.Text!=label)state.Text=label;
-        nonce=ctr?.PendingNonce();
+        nonce=session.PendingId;snapshotMode=session.SnapshotMode;
         accept.Enabled=decline.Enabled=session.Pending&&nonce is not null;
         revoke.Enabled=session.Ready||session.Pending;
-        input.Enabled=session.Ready;
-        search.Enabled=session.Ready&&searchRun is null&&ContactBroker.ValidQuery(input.Text);
+        input.Enabled=session.Ready&&(!session.SnapshotMode||session.SnapshotCount.HasValue);
+        search.Enabled=input.Enabled&&searchRun is null&&ContactBroker.ValidQuery(input.Text);
     }
     async Task Search(){
         if(shown!=bridge()||shown is not { } server||!server.Contacts.State().Ready||searchRun is not null)return;
         using var cancel=new CancellationTokenSource();
         searchRun=cancel;search.Enabled=false;rows.Items.Clear();detail.Text="Ожидаем поиск на телефоне…";
+        if(server.Contacts.State().SnapshotMode)detail.Text="Поиск в синхронизированных контактах…";
         var epoch=generation;
         try{
             var answer=await server.Contacts.Submit(input.Text,cancel.Token);

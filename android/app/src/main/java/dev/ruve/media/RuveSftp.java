@@ -167,7 +167,7 @@ final class RuveSftp implements AutoCloseable {
             return sftp.ls(directory,(RemoteResourceSelector)entry->{
                 if(++count[0]>256)return RemoteResourceSelector.Result.BREAK;
                 String name=entry.getName();
-                return !name.contains("/")&&validPath("/"+name)&&(entry.isDirectory()||entry.isRegularFile())?
+                return !name.contains("/")&&validPath("/"+name)&&SftpListingPolicy.visibleKind(directory,entry.isDirectory(),entry.isRegularFile())?
                     RemoteResourceSelector.Result.ACCEPT:RemoteResourceSelector.Result.CONTINUE;
             });
         }

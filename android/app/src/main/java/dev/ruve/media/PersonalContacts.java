@@ -2,19 +2,23 @@ package dev.ruve.media;
 
 import android.Manifest;
 import android.app.KeyguardManager;
-import android.content.ContentUris;
 import android.content.Context;
-import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
-import android.net.Uri;
 import android.os.Build;
 import android.os.CancellationSignal;
+import android.os.OperationCanceledException;
 import android.os.UserManager;
 import android.provider.ContactsContract;
 import android.provider.ContactsContract.CommonDataKinds.Phone;
 import android.provider.ContactsContract.Contacts;
-import android.provider.ContactsContract.Data;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.function.BooleanSupplier;
 
 final class PersonalContacts {
     static boolean supported(Context context) {
@@ -33,41 +37,75 @@ final class PersonalContacts {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
-    static LocalContacts.Row selected(Context context, Intent result, CancellationSignal signal) {
-        if (!allowed(context)) return null;
-        Uri original = LocalContactPicker.selectedUri(result);
-        if (original == null) return null;
-        try {
-            return LocalContacts.readSelection(original.toString(), new LocalContacts.PhoneSource() {
-                @Override public boolean hasExactReadGrant(String ignored) {
-                    return allowed(context) && LocalContactPicker.hasGrant(context, original, signal);
-                }
+    static List<LocalContacts.Row> search(Context context, String query, CancellationSignal signal,
+                                          BooleanSupplier valid) {
+        if (ContactsWire.query(query) == null) return List.of();
+        return read(context, query, signal, valid);
+    }
 
-                @Override public LocalContacts.ProviderRow readSingleRow(String ignored) {
-                    long selected = ContentUris.parseId(original);
-                    if (!personalId(selected)) return null;
-                    // Canonical one-item URI in the current user's default provider, never enterprise/directory.
-                    Uri local = ContentUris.withAppendedId(Phone.CONTENT_URI, selected);
-                    String[] columns = { Phone._ID, Phone.CONTACT_ID, Data.MIMETYPE, Phone.DISPLAY_NAME_PRIMARY, Phone.NUMBER };
-                    try (Cursor row = context.getContentResolver().query(local, columns, null, null, null, signal)) {
-                        if (row == null || row.getCount() != 1 || !row.moveToFirst()
-                                || row.getLong(row.getColumnIndexOrThrow(Phone._ID)) != selected
-                                || !personalId(row.getLong(row.getColumnIndexOrThrow(Phone.CONTACT_ID)))
-                                || !LocalContacts.MIME_PHONE.equals(row.getString(row.getColumnIndexOrThrow(Data.MIMETYPE)))
-                                || !allowed(context)) return null;
-                        return new LocalContacts.ProviderRow(LocalContacts.MIME_PHONE,
-                                row.getString(row.getColumnIndexOrThrow(Phone.DISPLAY_NAME_PRIMARY)),
-                                row.getString(row.getColumnIndexOrThrow(Phone.NUMBER)));
-                    }
+    static List<LocalContacts.Row> snapshot(Context context, CancellationSignal signal, BooleanSupplier valid) {
+        return read(context, null, signal, valid);
+    }
+
+    private static List<LocalContacts.Row> read(Context context, String query, CancellationSignal signal,
+                                                BooleanSupplier valid) {
+        boolean snapshot = query == null;
+        // Only the non-enterprise Contacts Provider in the calling personal profile.
+        // The cursor is scoped to one request (not collected, cached or exported).
+        BooleanSupplier permitted = () -> !signal.isCanceled() && valid.getAsBoolean() && allowed(context);
+        if (!permitted.getAsBoolean()) throw new OperationCanceledException();
+        BooleanSupplier live = () -> !signal.isCanceled() && valid.getAsBoolean();
+        List<ContactsBook.Hit> hits;
+        String[] columns = { Contacts._ID, Contacts.DISPLAY_NAME_PRIMARY };
+        try (Cursor cursor = context.getContentResolver().query(Contacts.CONTENT_URI, columns, null, null, null, signal)) {
+            if (cursor == null) return List.of();
+            int id = cursor.getColumnIndexOrThrow(Contacts._ID);
+            int label = cursor.getColumnIndexOrThrow(Contacts.DISPLAY_NAME_PRIMARY);
+            ContactsBook.Cursor rows = new ContactsBook.Cursor() {
+                public boolean next() { return cursor.moveToNext(); }
+                public long personalId() {
+                    long value = cursor.getLong(id);
+                    return PersonalContacts.personalId(value) ? value : -1;
                 }
-            });
-        } catch (RuntimeException rejected) {
-            return null;
+                public String name() { return cursor.getString(label); }
+            };
+            hits = snapshot ? ContactsBook.snapshot(rows, live) : ContactsBook.search(query, rows, live);
         }
+        if (!permitted.getAsBoolean()) throw new OperationCanceledException();
+        if (hits.isEmpty()) return List.of();
+        var masks = new HashMap<Long, String>();
+        var permittedIds = new HashSet<Long>();
+        String[] args = new String[hits.size()];
+        for (int i = 0; i < hits.size(); i++) {
+            long id = hits.get(i).id();
+            permittedIds.add(id);
+            args[i] = Long.toString(id);
+        }
+        // Fetch phone rows only for this request's bounded result IDs; a name without a phone is valid.
+        String filter = Phone.CONTACT_ID + " IN (" + String.join(",", Collections.nCopies(args.length, "?")) + ")";
+        String[] numbers = { Phone._ID, Phone.CONTACT_ID, Phone.NUMBER };
+        try (Cursor cursor = context.getContentResolver().query(Phone.CONTENT_URI, numbers, snapshot ? null : filter, snapshot ? null : args,
+                Phone._ID + " ASC", signal)) {
+            if (cursor != null) {
+                int id = cursor.getColumnIndexOrThrow(Phone._ID);
+                int contactId = cursor.getColumnIndexOrThrow(Phone.CONTACT_ID);
+                int phone = cursor.getColumnIndexOrThrow(Phone.NUMBER);
+                while (masks.size() < permittedIds.size() && live.getAsBoolean() && cursor.moveToNext()) {
+                    long owner = cursor.getLong(contactId);
+                    if (!permittedIds.contains(owner) || !personalId(cursor.getLong(id)) || masks.containsKey(owner)) continue;
+                    String mask = LocalContacts.mask(cursor.getString(phone));
+                    if (mask != null) masks.put(owner, mask);
+                }
+            }
+        }
+        if (!permitted.getAsBoolean()) throw new OperationCanceledException();
+        var results = new ArrayList<LocalContacts.Row>(hits.size());
+        for (var match : hits) results.add(new LocalContacts.Row(match.name(), masks.get(match.id())));
+        return List.copyOf(results);
     }
 
     private static boolean personalId(long id) {
-        return ContactsWire.personalId(id,Contacts.isEnterpriseContactId(id),ContactsContract.isProfileId(id));
+        return ContactsWire.personalId(id, Contacts.isEnterpriseContactId(id), ContactsContract.isProfileId(id));
     }
 
     private PersonalContacts() {}

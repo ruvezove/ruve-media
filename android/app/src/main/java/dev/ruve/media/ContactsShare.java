@@ -1,14 +1,12 @@
 package dev.ruve.media;
 
 import android.content.Context;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import org.json.JSONArray;
 import org.json.JSONObject;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -30,11 +28,12 @@ final class ContactsShare implements AutoCloseable {
         final Connection peer;
         final String nonce = UUID.randomUUID().toString().replace("-", "");
         final long started = SystemClock.elapsedRealtime();
-        volatile List<LocalContacts.Row> selected;
+        final CancellationSignal lookup = new CancellationSignal();
         volatile String lease;
         volatile long expires;
         String lastRequestId;
-        Sharing(Connection c,List<LocalContacts.Row> rows) { peer=c; selected=rows; }
+        boolean legacy;
+        Sharing(Connection c) { peer=c; }
     }
 
     ContactsShare(Context ctx,Runnable notify) { context = ctx.getApplicationContext(); changed = notify; }
@@ -70,26 +69,11 @@ final class ContactsShare implements AutoCloseable {
             return;
         }
         if (!visible || !ready() || sharing != null || !PersonalContacts.allowed(context)) return;
-        if (!input.startsWith(route + "|") || input.length() > 4096) return;
-        try {
-            JSONArray supplied = new JSONArray(input.substring(route.length()+1));
-            if (supplied.length()==0 || supplied.length()>LocalContacts.LIMIT) return;
-            List<LocalContacts.Row> selected = new ArrayList<>();
-            for (int n=0; n<supplied.length(); n++) {
-                JSONObject value = supplied.getJSONObject(n);
-                if (value.length()!=2 || !(value.opt("name") instanceof String name)
-                        || !(value.opt("mask") instanceof String mask)) return;
-                var candidate = new LocalContacts.Row(name, mask);
-                if (!ContactsWire.row(candidate)) return;
-                if (!selected.contains(candidate)) selected.add(candidate);
-            }
-            sharing = new Sharing(peer, Collections.unmodifiableList(selected));
-            note = "Подтвердите запрос в окне контактов на ПК.";
-            main.post(tick);
-            changed.run();
-        } catch (Exception invalid) {
-            // The wire state never receives unverified identifiers or fields.
-        }
+        if (!"contacts-share".equals(action) || route.isBlank() || !route.equals(input)) return;
+        sharing = new Sharing(peer);
+        note = "Подтвердите поиск по всем личным контактам на ПК.";
+        main.post(tick);
+        changed.run();
     }
 
     private boolean valid(Sharing s) {
@@ -113,12 +97,23 @@ final class ContactsShare implements AutoCloseable {
                 if (!valid(s)) throw new IllegalStateException();
                 if (s.lease == null) {
                     long sent = SystemClock.elapsedRealtime();
-                    JSONObject reply = s.peer.contacts("open",body("nonce",s.nonce),()->valid(s));
+                    JSONObject reply;
+                    try {
+                        JSONObject open=body("nonce",s.nonce);
+                        if (!s.legacy) open.put("syncV",1);
+                        reply=s.peer.contacts("open",open,()->valid(s));
+                    } catch (Connection.Response unsupported) {
+                        if (s.legacy || unsupported.status!=400 || !valid(s)) throw unsupported;
+                        s.legacy=true;
+                        reply=s.peer.contacts("open",body("nonce",s.nonce),()->valid(s));
+                    }
                     version(reply);
                     Object state = reply.opt("status");
                     if ("disabled".equals(state)||"denied".equals(state)) finish = DISABLED;
                     else if ("ready".equals(state)) {
-                        if (reply.length()!=4 || !(reply.opt("leaseId") instanceof String id) || !ContactsWire.id(id))
+                        boolean sync = reply.has("syncV");
+                        if (sync && s.legacy) throw new IllegalArgumentException();
+                        if ((sync ? reply.length()!=5 || integer(reply,"syncV")!=1 : reply.length()!=4) || !(reply.opt("leaseId") instanceof String id) || !ContactsWire.id(id))
                             throw new IllegalArgumentException();
                         int ttl = integer(reply, "ttlMs");
                         if (!ContactsWire.fresh(sent,SystemClock.elapsedRealtime(),ttl,ContactsWire.LEASE_MS))
@@ -126,7 +121,12 @@ final class ContactsShare implements AutoCloseable {
                         s.expires = sent + ttl;
                         s.lease = id;
                         if (sharing != s) { cancel(s.peer,"leaseId",id); return; }
-                        status = "Поиск по выбранным контактам доступен на ПК.";
+                        if (sync) {
+                            sendSnapshot(s);
+                            status = "Контакты синхронизированы для этого сеанса. При закрытии они удалятся с ПК.";
+                        } else {
+                            status = "Этот мост поддерживает только поиск по всей книге. Для синхронизации обновите мост.";
+                        }
                     } else if (!"pending".equals(state)||reply.length()!=2) throw new IllegalArgumentException();
                 } else {
                     long sent = SystemClock.elapsedRealtime();
@@ -143,8 +143,10 @@ final class ContactsShare implements AutoCloseable {
                             throw new IllegalArgumentException();
                         s.lastRequestId=id;
                         JSONArray rows = new JSONArray();
-                        for (LocalContacts.Row result : ContactsWire.match(text,s.selected)) {
-                            rows.put(new JSONObject().put("name",result.alias()).put("mask",result.mask()));
+                        for (LocalContacts.Row result : PersonalContacts.search(context, text, s.lookup,
+                                ()->sharing==s && SystemClock.elapsedRealtime()<s.expires
+                                        && ContactsWire.fresh(sent,SystemClock.elapsedRealtime(),ttl,ContactsWire.QUERY_MS))) {
+                            rows.put(new JSONObject().put("name",result.alias()).put("mask",result.mask() == null ? JSONObject.NULL : result.mask()));
                         }
                         if (!valid(s) || !ContactsWire.fresh(sent,SystemClock.elapsedRealtime(),ttl,ContactsWire.QUERY_MS))
                             throw new IllegalStateException();
@@ -155,6 +157,8 @@ final class ContactsShare implements AutoCloseable {
                             throw new IllegalArgumentException();
                     }
                 }
+            } catch (ContactsBook.Overflow many) {
+                finish = "Больше 5000 контактов. Книга не передана.";
             } catch (Exception stale) {
                 finish = "Сеанс закрыт или ПК не подтвердил запрос.";
             }
@@ -171,13 +175,35 @@ final class ContactsShare implements AutoCloseable {
         });
     }
 
+    private void sendSnapshot(Sharing s) throws Exception {
+        var records = PersonalContacts.snapshot(context, s.lookup,
+                ()->sharing==s && SystemClock.elapsedRealtime()<s.expires);
+        for (int offset=0;;) {
+            if (!valid(s)) throw new IllegalStateException();
+            int end=Math.min(offset+ContactsBook.CHUNK,records.size());
+            boolean last=end==records.size();
+            JSONArray batch=new JSONArray();
+            for (int i=offset;i<end;i++) {
+                var row=records.get(i);
+                batch.put(new JSONObject().put("name",row.alias()).put("mask",row.mask()==null ? JSONObject.NULL : row.mask()));
+            }
+            JSONObject result=s.peer.contacts("sync",body("leaseId",s.lease).put("offset",offset)
+                    .put("last",last).put("rows",batch),()->valid(s));
+            version(result);
+            if (result.length()!=2 || !Boolean.TRUE.equals(result.opt("accepted")) || !valid(s))
+                throw new IllegalStateException();
+            if (last) return;
+            offset=end;
+        }
+    }
+
     private void stop(String message) {
         Sharing old = sharing;
         sharing = null;
         main.removeCallbacks(tick);
         note = message;
         if (old != null) {
-            old.selected = null;
+            old.lookup.cancel();
             String lease = old.lease;
             cancel(old.peer,lease == null ? "nonce" : "leaseId",lease == null ? old.nonce : lease);
         }

@@ -265,7 +265,7 @@ private val Outer = RoundedCornerShape(24.dp)
                                         CLIP -> ClipboardPage(m) { op, value -> if (page == CLIP && !adding) dispatch(op, value) }
                                         FINDPHONE -> FindPhonePage(m, dispatch)
                                         MONITOR -> MonitorPage(m)
-                                        SMS -> SmsPage(dispatch)
+                                        SMS -> SmsPage()
                                         NOTICES -> if (page == NOTICES && !adding) PhoneNoticePage(m, dispatch)
                                         CONTACTS -> ScrollPage {
                                             val current = page == CONTACTS && !adding
@@ -401,7 +401,9 @@ private fun tint(raw: Color): Color {
             Text("Сопряжение", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
             val busy = m.bool("pairing")
             val preview = m.str("pairPreview")
+            if (!adding) Detail("Это отдельная установка Ruve Media. Старый Preview и его данные останутся на месте. Для новой пары выберите отдельный компьютер или свободный способ подключения; не сбрасывайте старую пару.")
             Detail(m.str("status"))
+            Detail("Поиск телефона включён для сопряжённых ПК по умолчанию. Когда Ruve Media открыт, разрешённый ПК может подать звуковой сигнал и увидеть заряд. Отключение: Модули → Поиск телефона.")
             if (preview.isNotBlank()) Detail(preview)
             OutlinedTextField(
                 (nickname ?: suggested), { nickname = it.take(40) },
@@ -464,7 +466,7 @@ private fun tint(raw: Color): Color {
         ModuleTile("Файлы", "Передать файл выбранному ПК", "files") { open(FILES) }
         Text("Уведомления и связь", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
         ModuleTile("Уведомления телефона", "Сигналы на ПК без текста уведомлений", "files") { open(NOTICES) }
-        ModuleTile("SMS", "Открыть черновик на этом телефоне", "files") { open(SMS) }
+        ModuleTile("SMS", "История SMS на ПК", "files") { open(SMS) }
         Text("Полезное", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
         ModuleTile("Поиск телефона", "Подать звуковой сигнал с сопряжённого ПК", "pc") { open(FINDPHONE) }
         ModuleTile("Синхронизация контактов", "Выбрать и искать контакты только на телефоне", "pc") { open(CONTACTS) }
@@ -611,26 +613,32 @@ private fun tint(raw: Color): Color {
     var candidate by remember(route, path, connected) { mutableStateOf<Item?>(null) }
     var revoke by remember(route) { mutableStateOf(false) }
     Pane {
-        Text("Папка SFTP · только чтение", style = MaterialTheme.typography.titleMedium,
+        Text("SFTP · только чтение", style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.semantics { heading() })
         Detail(m.str("sftpGateStatus").ifBlank { m.str("sftpStatus").ifBlank {
             if (available) "Запрос подтверждается на ПК." else "Доступно для сопряжённого ПК через LAN или Tailscale."
         } })
         if (!connected) Choice("Проверить доступность", m.bool("sftpCanCheck")) { action("sftp-refresh") }
         if (connected) {
-            Text(path)
+            if (path == "/") {
+                Text("Разрешённые папки", style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.semantics { heading() })
+                Detail("Папки, которые выбрали на ПК. Системные диски и остальные папки не показываются.")
+            } else Text(path)
             if (path != "/") Choice("На уровень выше", available && !busy) {
                 action("sftp-list", path.substringBeforeLast('/').ifBlank { "/" })
             }
             val rows = m.raw.optJSONArray("sftpRows")
-            if (rows == null || rows.length() == 0) Detail("Нет доступных файлов.")
+            if (rows == null || rows.length() == 0) Detail(
+                if (path == "/") "Сейчас нет разрешённых папок." else "В этой папке нет доступных файлов.")
             else for (i in 0 until rows.length()) {
                 val item = rows.optJSONObject(i) ?: continue
                 val name = item.optString("name")
                 val child = item.optString("path")
                 if (name.isBlank() || child.isBlank()) continue
                 val directory = item.optBoolean("dir")
-                Choice((if (directory) "Папка: " else "Файл: ") + name, available && !busy) {
+                if (path == "/" && !directory) continue
+                Choice((if (path == "/") "" else if (directory) "Папка: " else "Файл: ") + name, available && !busy) {
                     if (directory) action("sftp-list", child) else candidate = Item(child, name)
                 }
             }
@@ -1241,20 +1249,12 @@ private fun repeatLabel(value: Int) = when (value) {
 }
 
 
-@Composable private fun SmsPage(send: Dispatch) {
-    var phone by remember { mutableStateOf("") }
-    var text by remember { mutableStateOf("") }
+@Composable private fun SmsPage() {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Header("SMS", "Черновик откроется в приложении SMS. Отправка только вручную.")
+        Header("История SMS", "Только чтение и синхронизация с сопряжённым ПК.")
         Pane {
-            OutlinedTextField(phone, { phone = it.take(32) }, label = { Text("Номер телефона") },
-                modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(text, { text = it.take(480) }, label = { Text("Сообщение") },
-                modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 4)
-            Primary("Открыть черновик", LocalSmsDraft.create(phone, text) != null) {
-                send("sms-compose", org.json.JSONObject().put("phone", phone).put("text", text).toString())
-                phone = ""; text = ""
-            }
+            Text("Недоступно в этой сборке", style = MaterialTheme.typography.titleMedium)
+            Detail("Для чтения истории нужна отдельная сборка с разрешением Android. Ruve не открывает создание SMS и не отправляет сообщения.")
         }
     }
 }
@@ -1291,10 +1291,10 @@ private fun repeatLabel(value: Int) = when (value) {
     var prompt by remember(route) { mutableStateOf(false) }
     ScrollPage {
         Header("Поиск телефона")
-        ModulePeer(m, m.str("findPhoneStatus").ifBlank { if (consent) "Режим разрешён на телефоне." else "Режим выключен." })
+        ModulePeer(m, m.str("findPhoneStatus").ifBlank { if (consent) "Поиск разрешён для этого ПК." else "Поиск не разрешён для этого ПК." })
         Pane {
             Detail("Работает только пока Ruve Media открыт на телефоне. Беззвучный режим и «Не беспокоить» не обходятся.")
-            if (consent) Choice("Выключить поиск телефона") { send("findphone-disable",route) }
+            if (consent) Choice("Выключить поиск для этого ПК") { send("findphone-disable",route) }
             else Primary("Разрешить поиск с этого ПК",m.bool("findPhoneReady")) { prompt=true }
         }
     }

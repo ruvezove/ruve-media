@@ -257,7 +257,24 @@ final class Connection {
             throw new IOException("??????????? ????? ????? ?? ???????.");
         if(!progress.active()||SystemClock.elapsedRealtime()>deadline)throw new InterruptedIOException("???????? ???????? ??? ???????.");
     }
-    JSONObject findPhoneReport(JSONObject report)throws Exception{ensureClock();return json("/find-phone/report",report,false);}
+    JSONObject findPhoneReport(JSONObject report,java.util.function.BooleanSupplier allowWrite)throws Exception{
+        if(token==null||!allowWrite.getAsBoolean())throw new IOException("No active session");
+        ensureClock();
+        if(!allowWrite.getAsBoolean())throw new IOException("No active session");
+        final byte[] reply;
+        if(bluetooth==null){
+            reply=requestOver("/find-phone/report",report,false,16_384,port,null,allowWrite);
+        }else{
+            BLUETOOTH_WIRE.lockInterruptibly();
+            try{
+                if(!allowWrite.getAsBoolean())throw new IOException("No active session");
+                try(BluetoothLink link=BluetoothLink.open(bluetooth)){
+                    reply=requestOver("/find-phone/report",report,false,16_384,link.port(),null,allowWrite);
+                }
+            }finally{BLUETOOTH_WIRE.unlock();}
+        }
+        return new JSONObject(new String(reply,StandardCharsets.UTF_8));
+    }
     JSONObject monitor()throws Exception{ensureClock();return json("/monitor",null,false);}
     JSONObject sftpGet()throws Exception{
         if(bluetooth!=null)throw new IOException("SFTP is not supported over Bluetooth");
@@ -276,7 +293,7 @@ final class Connection {
         return new JSONObject(new String(requestOver("/phone-notices/report",body,false,4096,port,null,allowWrite),StandardCharsets.UTF_8));
     }
     JSONObject contacts(String action,JSONObject body,java.util.function.BooleanSupplier allowWrite)throws Exception{
-        if(bluetooth!=null||token==null||!(action.equals("open")||action.equals("poll")||action.equals("answer")||action.equals("close")))
+        if(bluetooth!=null||token==null||!(action.equals("open")||action.equals("poll")||action.equals("answer")||action.equals("sync")||action.equals("close")))
             throw new IOException("Contacts unavailable");
         if(!allowWrite.getAsBoolean())throw new IOException("No active session");
         ensureClock();

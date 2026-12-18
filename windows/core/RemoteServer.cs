@@ -284,6 +284,7 @@ public sealed class RemoteServer : IAsyncDisposable
         a.MapPost("/contacts/open", (Func<HttpContext,Task<IResult>>)(c=>ContactEndpoint(c,"open",["v","nonce"])));
         a.MapPost("/contacts/poll", (Func<HttpContext,Task<IResult>>)(c=>ContactEndpoint(c,"poll",["v","leaseId"])));
         a.MapPost("/contacts/answer", (Func<HttpContext,Task<IResult>>)(c=>ContactEndpoint(c,"answer",["v","leaseId","requestId","rows"])));
+        a.MapPost("/contacts/sync", (Func<HttpContext,Task<IResult>>)(c=>ContactEndpoint(c,"sync",["v","leaseId","offset","last","rows"])));
         a.MapPost("/contacts/close", (Func<HttpContext,Task<IResult>>)(c=>ContactEndpoint(c,"close",["v","leaseId"])));
         a.MapPost("/phone-notices/report",(Func<HttpContext,Task<IResult>>)PhoneNoticesEndpoint);
         a.MapPost("/find-phone/report", (Func<HttpContext,Task<IResult>>)FindPhoneEndpoint);
@@ -425,17 +426,26 @@ public sealed class RemoteServer : IAsyncDisposable
         long pairRevision,gateRevision;
         lock(gate){
             int code=Authorize(c);if(code!=200)return Results.StatusCode(code);
+            if(action=="sync"&&listen.Bluetooth)return Results.StatusCode(403);
             pairRevision=pairGeneration;gateRevision=Contacts.Generation;
         }
         Private(c);
-        var body=await StrictObject(c,action=="answer"?8192:512,fields,action=="close"?["v","nonce"]:null);
+        var body=await StrictObject(c,action switch {"sync"=>65_536,"answer"=>8192,_=>512},fields,
+            action switch {"close"=>["v","nonce"],"open"=>["v","nonce","syncV"],_=>null});
         if(body is null||body["v"].ValueKind!=JsonValueKind.Number||!body["v"].TryGetInt32(out int v)||v!=1||c.Connection.RemoteIpAddress is not { } peer)return Results.BadRequest();
         var lease=ContactId(body,"leaseId");var nonce=ContactId(body,"nonce");
         var request=ContactId(body,"requestId");
         if(action=="open"?nonce is null:action=="close"?lease is null&&nonce is null:lease is null)return Results.BadRequest();
-        ContactRow[]? rows=null;
-        if(action=="answer"){
-            if(request is null||body["rows"].ValueKind!=JsonValueKind.Array||body["rows"].GetArrayLength()>10)return Results.BadRequest();
+        bool mode=body.ContainsKey("syncV");
+        if(mode&&(body["syncV"].ValueKind!=JsonValueKind.Number||!body["syncV"].TryGetInt32(out int wire)||wire!=1))return Results.BadRequest();
+        ContactRow[]? rows=null;int offset=0;bool last=false;
+        if(action=="sync"&&(body["offset"].ValueKind!=JsonValueKind.Number||!body["offset"].TryGetInt32(out offset)||
+            offset<0||offset>ContactBroker.SnapshotMax||body["last"].ValueKind is not (JsonValueKind.True or JsonValueKind.False)))
+            return Results.BadRequest();
+        if(action=="sync")last=body["last"].GetBoolean();
+        if(action is "answer" or "sync"){
+            if(action=="answer"&&request is null||body["rows"].ValueKind!=JsonValueKind.Array||
+                body["rows"].GetArrayLength()>(action=="sync"?ContactBroker.SnapshotChunkMax:10))return Results.BadRequest();
             var found=new List<ContactRow>();
             foreach(var row in body["rows"].EnumerateArray()){
                 if(row.ValueKind!=JsonValueKind.Object)return Results.BadRequest();
@@ -446,23 +456,27 @@ public sealed class RemoteServer : IAsyncDisposable
                         gotMask=true;mask=prop.Value.ValueKind==JsonValueKind.Null?null:prop.Value.GetString();
                     }else return Results.BadRequest();
                 }
-                if(!ContactBroker.ValidContactName(name)||!gotMask)return Results.BadRequest();
+                if(!gotMask||!ContactBroker.ValidProjection(new(name!,mask)))return Results.BadRequest();
                 found.Add(new(name!,mask));
             }
             rows=found.ToArray();
         }
         lock(gate){
-            if(!CurrentPair(pairRevision)||gateRevision!=Contacts.Generation)return Results.StatusCode(409);
+            if(c.RequestAborted.IsCancellationRequested||!CurrentPair(pairRevision)||gateRevision!=Contacts.Generation)return Results.StatusCode(409);
             switch(action){
                 case "open":
-                    var opening=Contacts.Open(pairRevision,peer,nonce!);
+                    var opening=Contacts.Open(pairRevision,peer,nonce!,mode);
                     if(opening.Status=="busy")return Results.StatusCode(409);
-                    return opening.LeaseId is { } id?Results.Json(new {v=1,status=opening.Status,leaseId=id,ttlMs=opening.TtlMs}):Results.Json(new {v=1,status=opening.Status});
+                    if(opening.LeaseId is not { } id)return Results.Json(new {v=1,status=opening.Status});
+                    return opening.SnapshotMode?Results.Json(new {v=1,status=opening.Status,leaseId=id,ttlMs=opening.TtlMs,syncV=1}):
+                        Results.Json(new {v=1,status=opening.Status,leaseId=id,ttlMs=opening.TtlMs});
                 case "poll":
                     var poll=Contacts.Poll(pairRevision,peer,lease!);
                     return poll.Accepted?Results.Json(new {v=1,query=poll.Query}):Results.StatusCode(409);
                 case "answer":
                     return Contacts.Answer(pairRevision,peer,lease!,request!,rows!)?Results.Json(new {v=1,accepted=true}):Results.StatusCode(409);
+                case "sync":
+                    return Contacts.Sync(pairRevision,peer,lease!,offset,last,rows!)?Results.Json(new {v=1,accepted=true}):Results.StatusCode(409);
                 case "close":
                     Contacts.Close(pairRevision,peer,lease,nonce);return Results.Json(new {v=1,closed=true});
                 default:return Results.NotFound();

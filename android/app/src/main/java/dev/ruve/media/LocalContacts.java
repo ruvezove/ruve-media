@@ -10,6 +10,7 @@ import java.util.regex.Pattern;
 /** Phone-only projection. Nothing here serializes a contact or persists picker grants. */
 final class LocalContacts {
     static final int LIMIT = 32;
+    private static final int WIRE_NAME_UTF16 = 96;
     static final String AUTHORITY = "com.android.contacts";
     static final String MIME_PHONE = "vnd.android.cursor.item/phone_v2";
     private static final Pattern URI = Pattern.compile("content://com\\.android\\.contacts/data/(?:phones/)?[1-9][0-9]{0,18}");
@@ -35,7 +36,8 @@ final class LocalContacts {
         if (raw == null || raw.length() > 192 || raw.codePoints().anyMatch(LocalContacts::hiddenFormat)) return null;
         String name = Normalizer.normalize(raw, Normalizer.Form.NFKC)
                 .replaceAll("[\\p{Zs}]+", " ").trim();
-        if (name.isEmpty() || name.codePointCount(0, name.length()) > 64) return null;
+        if (name.isEmpty() || name.length() > WIRE_NAME_UTF16
+                || name.codePointCount(0, name.length()) > 64) return null;
         if (name.codePoints().noneMatch(Character::isLetter)) return null;
         if (name.codePoints().anyMatch(cp -> !Character.isLetter(cp) && !isMark(cp)
                 && " -.'’‐‑".indexOf(cp) < 0)) return null;

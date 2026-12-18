@@ -8,7 +8,7 @@
   <RuntimeIdentifier Condition="'$(RuntimeIdentifier)'==''">win-x64</RuntimeIdentifier>
   <ImplicitUsings>enable</ImplicitUsings>
   <Nullable>enable</Nullable>
-  <AssemblyName>RuveMedia</AssemblyName><Version>0.1.34</Version>
+  <AssemblyName>RuveMedia</AssemblyName><Version>0.1.35</Version>
  </PropertyGroup>
  <ItemGroup><ProjectReference Include="../core/Core.csproj" /><PackageReference Include="QRCoder" Version="1.6.0" /></ItemGroup>
  <ItemGroup Condition="'$(RuveSftpSha256)' != ''">
@@ -18,3 +18,4 @@
   <AssemblyMetadata Include="RuveContactsClientSha256" Value="$(RuveContactsClientSha256)" />
  </ItemGroup>
 </Project>
+
