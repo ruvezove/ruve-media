@@ -1,0 +1,14 @@
+{
+  "sources": {
+    "windows": "0.1.34",
+    "android": "0.1.33-preview",
+    "sftp": "0.1.30-compatible helper"
+  },
+  "inputSourceArchivesSha256": {
+    "windows": "10CEC641C0C9B88B3464EAC3317EE86C878CF63CF6999B3C8E49C20A06C123ED",
+    "android": "BC8BE36D7A77A6447F7EFB60FC77C5CC24F02C293309AFEF4756285577775108",
+    "sftp": "4172967CD136172B80ACF88D2429A8C2AA48ACABBE098AA8FD5ED6E980BD018E"
+  },
+  "releaseAssetGate": "review required; no binaries in source tree",
+  "goHelperRebuiltSha256": "48F08596AF5EE2BBD4CDC4B38D7546DAD5EC1D2F610C161F2B953EF1049CE1C7"
+}

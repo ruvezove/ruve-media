@@ -1,0 +1,57 @@
+using System;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+
+public class RuveNativeProof {
+  private static async Task<string> Compare(X509Certificate2 cert, SslProtocols protocol) {
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var expected = SHA256.HashData(cert.RawData);
+    var server = Task.Run(async () => {
+      try {
+        using var peer = await listener.AcceptTcpClientAsync(limit.Token);
+        using var serverWire = new SslStream(peer.GetStream());
+        await serverWire.AuthenticateAsServerAsync(new SslServerAuthenticationOptions {
+           ServerCertificate = cert, EnabledSslProtocols = protocol, AllowTlsResume = false
+        },limit.Token);
+        await serverWire.WriteAsync(new byte[] {21}, limit.Token);
+        return "OK " + serverWire.SslProtocol;
+      } catch(Exception e) { return e.GetType().Name+" "+e.InnerException?.Message+" "+e.Message; }
+    });
+    string verdict;
+    try {
+      using var client = new TcpClient();
+      await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, limit.Token);
+      using var channel = new SslStream(client.GetStream(), false, (_, leaf, chain, err) =>
+        leaf != null && (err & ~SslPolicyErrors.RemoteCertificateChainErrors)==SslPolicyErrors.None &&
+        CryptographicOperations.FixedTimeEquals(expected,SHA256.HashData(leaf.GetRawCertData())));
+      await channel.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost="127.0.0.1", EnabledSslProtocols=protocol, AllowTlsResume=false },limit.Token);
+      var b=new byte[1];
+      verdict = await channel.ReadAsync(b,limit.Token)==1 && b[0]==21 ? "PIN verified / application byte received" : "missing byte";
+    } catch(Exception e) { verdict = e.GetType().Name+" "+e.InnerException?.Message+" "+e.Message; }
+    return (await server)+" | client: "+verdict;
+  }
+  public static async Task Run() {
+    using var rsa=RSA.Create(2048);
+    var req=new CertificateRequest("CN=Ruve Media Local Test",rsa,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+    var san=new SubjectAlternativeNameBuilder();
+    san.AddIpAddress(IPAddress.Loopback); req.CertificateExtensions.Add(san.Build());
+    var oids=new OidCollection{new Oid("1.3.6.1.5.5.7.3.1")};
+    req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(oids,false));
+    using var leaf=req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10),DateTimeOffset.UtcNow.AddDays(1));
+    var pfx=leaf.Export(X509ContentType.Pfx);
+    try {
+      foreach (var flag in new[]{X509KeyStorageFlags.EphemeralKeySet|X509KeyStorageFlags.Exportable,X509KeyStorageFlags.UserKeySet,X509KeyStorageFlags.UserKeySet|X509KeyStorageFlags.Exportable}) {
+        using var cert=X509CertificateLoader.LoadPkcs12(pfx,"",flag);
+        foreach (var proto in new[]{SslProtocols.Tls12,SslProtocols.Tls13}) Console.WriteLine(flag+" "+proto+" "+await Compare(cert,proto));
+      }
+    } finally {CryptographicOperations.ZeroMemory(pfx);}
+  }
+}
